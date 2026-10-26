@@ -7,7 +7,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Get active tab
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
 
-    if (!tab.url.includes('epsilonscan.to')) {
+    if (!/epsilonscan\.to|epsilonsoft\.to/.test(tab.url)) {
         downloadView.innerHTML = '<div class="loading">Please navigate to an Epsilon Scan manga page.</div>';
         return;
     }
