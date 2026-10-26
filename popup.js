@@ -341,39 +341,22 @@ async function scrapeMangaDetails() {
         };
         const seriesSlug = getSlugFromUrl();
 
-        // Target chapter buttons
-        const chapterButtons = document.querySelectorAll('button[title^="Chapitre"], button[title^="Chapter"]');
+        // Chapter rows are now plain links; the "Read ch. 1" shortcut has no .font-display title
+        const chapterLinks = document.querySelectorAll(`a[href*="/serie/${seriesSlug}/chapter/"]`);
 
-        result.chapters = Array.from(chapterButtons).map(btn => {
-            const title = btn.getAttribute('title');
+        result.chapters = Array.from(chapterLinks)
+            .filter(link => link.querySelector('.font-display'))
+            .map(link => {
+                const titleEl = link.querySelector('.font-display');
+                const spans = link.querySelectorAll('span');
+                const dateEl = spans[spans.length - 1];
 
-            // Try thumbnail extraction as last resort
-            let uniqueHash = "";
-            let img = btn.querySelector('img[src*="/thumbnails/"]');
-            if (!img) img = btn.querySelector('img');
-
-            if (img && img.src) {
-                const parts = img.src.split('/');
-                const filename = parts[parts.length - 1];
-                uniqueHash = filename.split('.')[0];
-            }
-
-            let chapterNum = "";
-            const numMatch = title.match(/[\d\.]+/);
-            if (numMatch) chapterNum = numMatch[0];
-
-            const dateEl = btn.querySelector('span.whitespace-nowrap');
-            const date = dateEl ? dateEl.innerText : '';
-
-            let url = "#";
-            if (uniqueHash && seriesSlug && chapterNum) {
-                let typeSlug = "chapitre";
-                if (title.toLowerCase().startsWith('chapter')) typeSlug = "chapter";
-                url = `${origin}/serie/${seriesSlug}/chapter/${uniqueHash}-${typeSlug}-${chapterNum}`;
-            }
-
-            return { title, date, url };
-        });
+                return {
+                    title: titleEl ? titleEl.innerText.trim() : 'Chapter',
+                    date: dateEl ? dateEl.innerText.trim() : '',
+                    url: link.href
+                };
+            });
 
         return result;
     } catch (e) {
