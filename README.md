@@ -30,6 +30,7 @@
 ### 📥 Multiple Download Formats
 - **Images** - Individual files organized in folders
 - **PDF** - Single document with all pages
+- **EPUB** - E-book ready for any manga reader
 - **ZIP** - Compressed archive for manga readers
 
 </td>
@@ -48,7 +49,7 @@
 ### 📊 Progress Indicator
 - Real-time progress overlay during download
 - Shows captured image count while scrolling
-- Displays generation progress for PDF/ZIP
+- Displays generation progress for PDF/EPUB/ZIP
 
 </td>
 <td width="50%">
@@ -119,7 +120,7 @@ A sleek overlay shows real-time progress during scrolling, capturing, and file g
 1. **Navigate** to any manga page on Epsilon Scan
 2. **Click** the extension icon in the toolbar
 3. **Select** the chapters you want to download
-4. **Choose format** in Settings tab (Images/PDF/ZIP)
+4. **Choose format** in Settings tab (Images/PDF/EPUB/ZIP)
 5. **Click** "Download Selected"
 6. **Watch** as chapters are automatically processed!
 
@@ -138,9 +139,9 @@ A sleek overlay shows real-time progress during scrolling, capturing, and file g
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| **Scroll Speed** | Milliseconds per 100px scroll | 200 |
+| **Scroll Delay** | Milliseconds between scroll steps | 200 |
 | **Close Delay** | Seconds to wait at page bottom | 3 |
-| **Download Format** | Images / PDF / ZIP | Images |
+| **Download Format** | Images / PDF / EPUB / ZIP | Images |
 
 Access settings through the **Settings** tab in the extension popup.
 
@@ -192,8 +193,8 @@ For protected images rendered on canvas elements, the extension captures screens
 <details>
 <summary><strong>Images not capturing?</strong></summary>
 
-- Make sure you scroll slowly enough for images to load
-- Try increasing the "Scroll Speed" value in settings
+- Make sure the chapter pages have finished loading before downloading
+- Try increasing the "Scroll Delay" value in settings
 - Some protected canvases may fail due to CORS restrictions
 
 </details>

@@ -172,7 +172,7 @@
         <div id="view-settings" style="display:none;">
             <div style="font-size:12px; margin-bottom:15px; color:#ccc;">Adjust auto-download behavior.</div>
 
-            <label style="display:block; font-size:12px; margin-bottom:4px;">Scroll Speed (ms per 100px)</label>
+            <label style="display:block; font-size:12px; margin-bottom:4px;">Scroll Delay (ms per step)</label>
             <input type="number" id="setting-scroll-speed" value="200"
                 style="width:100%; padding:6px; background:#333; border:1px solid #444; color:#fff; border-radius:4px; margin-bottom:12px;">
             <div style="font-size:10px; color:#666; margin-bottom:12px; margin-top:-8px;">Lower is faster (e.g. 100),
@@ -189,10 +189,11 @@
                 style="width:100%; padding:6px; background:#333; border:1px solid #444; color:#fff; border-radius:4px; margin-bottom:12px;">
                 <option value="images">Images (Folder)</option>
                 <option value="pdf">PDF (Single File)</option>
+                <option value="epub">EPUB (E-book)</option>
                 <option value="zip">ZIP (Archive)</option>
             </select>
             <div style="font-size:10px; color:#666; margin-bottom:12px; margin-top:-8px;">
-                Images: Individual files in folder. PDF: Single document. ZIP: Compressed archive.
+                Images: Individual files in folder. PDF: Single document. EPUB: E-book for readers. ZIP: Compressed archive.
             </div>
 
             <button id="btn-save-settings" class="btn" style="width:100%;">Save Settings</button>

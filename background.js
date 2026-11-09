@@ -1,14 +1,49 @@
 // background.js
 
-let downloadQueue = [];
+const QUEUE_KEY = 'edQueue';
+const SETTINGS_KEY = 'edSettings';
+const ACTIVE_TAB_KEY = 'edActiveTab';
+const DEFAULT_SETTINGS = { scrollSpeed: 200, closeDelay: 3, format: 'images' };
+
+// Session storage survives service-worker shutdowns but not a browser restart,
+// which is exactly the lifetime a batch queue should have.
+const store = chrome.storage.session || chrome.storage.local;
+
 let isProcessingQueue = false;
-let currentDownloadSettings = { scrollSpeed: 200, closeDelay: 3, format: 'images' };
+
+function sanitizeFolderName(name) {
+  return (name || "Unknown_Chapter").replace(/[<>:"/\\|?*]/g, "").trim();
+}
+
+async function getStored(key, fallback) {
+  const data = await store.get(key);
+  return data[key] === undefined ? fallback : data[key];
+}
+
+// MV3 service workers can be shut down between chapters, so the queue lives in
+// storage instead of memory. Called on every worker start to resume a batch.
+async function resumeQueue() {
+  try {
+    const activeTabId = await getStored(ACTIVE_TAB_KEY, null);
+    if (activeTabId !== null) {
+      const tab = await chrome.tabs.get(activeTabId).catch(() => null);
+      if (tab) return; // Still downloading in that tab
+      await store.remove(ACTIVE_TAB_KEY);
+    }
+    if ((await getStored(QUEUE_KEY, [])).length > 0) {
+      processQueue();
+    }
+  } catch (e) {
+    console.error('Queue resume failed:', e);
+  }
+}
+resumeQueue();
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   if (request.action === "download_images") {
     const { chapterTitle, autoClose } = request;
-    const folderName = (chapterTitle || "Unknown_Chapter").replace(/[<>:"/\\|?*]/g, "").trim();
+    const folderName = sanitizeFolderName(chapterTitle);
 
     // Handle PDF download
     if (request.isPdf) {
@@ -18,54 +53,56 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         filename: `EpsilonDownloader/${folderName}/${folderName}.pdf`,
         conflictAction: 'overwrite'
       });
+    }
 
-      if (autoClose && sender.tab) {
-        setTimeout(() => { chrome.tabs.remove(sender.tab.id); processQueue(); }, 2000);
-      }
-      return;
+    // Handle EPUB download
+    else if (request.isEpub) {
+      console.log(`Downloading EPUB for ${chapterTitle}`);
+      chrome.downloads.download({
+        url: request.epubUrl,
+        filename: `EpsilonDownloader/${folderName}/${folderName}.epub`,
+        conflictAction: 'overwrite'
+      });
     }
 
     // Handle ZIP download
-    if (request.isZip) {
+    else if (request.isZip) {
       console.log(`Downloading ZIP for ${chapterTitle}`);
       chrome.downloads.download({
         url: request.zipUrl,
         filename: `EpsilonDownloader/${folderName}.zip`,
         conflictAction: 'overwrite'
       });
-
-      if (autoClose && sender.tab) {
-        setTimeout(() => { chrome.tabs.remove(sender.tab.id); processQueue(); }, 2000);
-      }
-      return;
     }
 
     // Handle individual images download
-    const { images } = request;
-    console.log(`Downloading ${images.length} images for ${chapterTitle}`);
+    else {
+      const { images } = request;
+      console.log(`Downloading ${images.length} images for ${chapterTitle}`);
 
-    images.forEach((url, index) => {
-      const paddedIndex = String(index + 1).padStart(3, '0');
-      let ext = 'jpg';
-      if (url.startsWith('data:')) {
-        if (url.includes('image/png')) ext = 'png';
-        else if (url.includes('image/webp')) ext = 'webp';
-      } else {
-        let parts = url.split('.').pop().split(/[?#]/)[0];
-        if (parts && parts.length <= 4) ext = parts;
-      }
+      images.forEach((url, index) => {
+        const paddedIndex = String(index + 1).padStart(3, '0');
+        let ext = 'jpg';
+        if (url.startsWith('data:')) {
+          if (url.includes('image/png')) ext = 'png';
+          else if (url.includes('image/webp')) ext = 'webp';
+        } else {
+          let parts = url.split('.').pop().split(/[?#]/)[0];
+          if (parts && parts.length <= 4) ext = parts;
+        }
 
-      chrome.downloads.download({
-        url: url,
-        filename: `EpsilonDownloader/${folderName}/${paddedIndex}.${ext}`,
-        conflictAction: 'overwrite'
+        chrome.downloads.download({
+          url: url,
+          filename: `EpsilonDownloader/${folderName}/${paddedIndex}.${ext}`,
+          conflictAction: 'overwrite'
+        });
       });
-    });
+    }
 
     if (autoClose && sender.tab) {
       console.log(`Auto-download finished for tab ${sender.tab.id}. Closing...`);
-      chrome.tabs.remove(sender.tab.id);
-      setTimeout(() => { processQueue(); }, 3000);
+      // Give blob/data URLs a moment to start downloading before the tab dies.
+      setTimeout(() => chrome.tabs.remove(sender.tab.id), 2000);
     }
 
     sendResponse({ status: "started" });
@@ -74,35 +111,71 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === "queue_downloads") {
     const { urls, settings } = request;
     if (urls && urls.length > 0) {
-      downloadQueue.push(...urls);
-
-      if (settings) {
-        currentDownloadSettings = settings;
-      }
-
-      console.log(`Added ${urls.length} chapters to queue. Total: ${downloadQueue.length}`);
-      if (!isProcessingQueue) {
+      (async () => {
+        const queue = await getStored(QUEUE_KEY, []);
+        queue.push(...urls);
+        await store.set({ [QUEUE_KEY]: queue });
+        if (settings) {
+          await store.set({ [SETTINGS_KEY]: settings });
+        }
+        console.log(`Added ${urls.length} chapters to queue. Total: ${queue.length}`);
         processQueue();
-      }
+      })();
     }
+    sendResponse({ status: "queued" });
   }
 });
 
-function processQueue() {
-  if (downloadQueue.length === 0) {
+// Continue the batch when a download tab closes (finished or manually closed).
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  try {
+    if (tabId !== await getStored(ACTIVE_TAB_KEY, null)) return;
+    await store.remove(ACTIVE_TAB_KEY);
     isProcessingQueue = false;
-    console.log("Queue finished.");
-    return;
+    processQueue();
+  } catch (e) {
+    console.error('Queue advance failed:', e);
   }
+});
 
+async function processQueue() {
+  if (isProcessingQueue) return;
   isProcessingQueue = true;
-  const url = downloadQueue.shift();
-  console.log("Processing:", url);
 
-  // Open tab with auto param + settings + format
-  const separator = url.includes('?') ? '&' : '?';
-  const targetUrl = `${url}${separator}auto=true&speed=${currentDownloadSettings.scrollSpeed}&delay=${currentDownloadSettings.closeDelay}&format=${currentDownloadSettings.format}`;
+  try {
+    const activeTabId = await getStored(ACTIVE_TAB_KEY, null);
+    if (activeTabId !== null) {
+      const tab = await chrome.tabs.get(activeTabId).catch(() => null);
+      if (tab) return; // Still downloading in that tab
+      await store.remove(ACTIVE_TAB_KEY);
+    }
 
-  // Open in background (active: false)
-  chrome.tabs.create({ url: targetUrl, active: false });
+    const queue = await getStored(QUEUE_KEY, []);
+    if (queue.length === 0) {
+      isProcessingQueue = false;
+      console.log("Queue finished.");
+      return;
+    }
+
+    const url = queue.shift();
+    if (queue.length > 0) {
+      await store.set({ [QUEUE_KEY]: queue });
+    } else {
+      await store.remove(QUEUE_KEY);
+    }
+
+    const settings = { ...DEFAULT_SETTINGS, ...(await getStored(SETTINGS_KEY, {})) };
+    console.log("Processing:", url);
+
+    // Open tab with auto param + settings + format
+    const separator = url.includes('?') ? '&' : '?';
+    const targetUrl = `${url}${separator}auto=true&speed=${settings.scrollSpeed}&delay=${settings.closeDelay}&format=${settings.format}`;
+
+    // Open in background (active: false)
+    const tab = await chrome.tabs.create({ url: targetUrl, active: false });
+    await store.set({ [ACTIVE_TAB_KEY]: tab.id });
+  } catch (e) {
+    console.error('Queue processing failed:', e);
+    isProcessingQueue = false;
+  }
 }

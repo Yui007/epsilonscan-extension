@@ -117,7 +117,182 @@ async function generateZip(imageUrls) {
     return URL.createObjectURL(blob);
 }
 
+// ========== EPUB GENERATION ==========
+function escapeXml(value) {
+    return String(value).replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;'
+    }[c]));
+}
+
+async function fetchEpubImage(url) {
+    const blob = await (await fetch(url)).blob();
+    if (blob.type === 'image/jpeg' || blob.type === 'image/png') {
+        return { blob, ext: blob.type === 'image/png' ? 'png' : 'jpg', mime: blob.type };
+    }
+
+    // Convert WebP/GIF/etc. to JPEG: not every EPUB reader supports WebP.
+    try {
+        const bitmap = await createImageBitmap(blob);
+        const canvas = document.createElement('canvas');
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        canvas.getContext('2d').drawImage(bitmap, 0, 0);
+        bitmap.close();
+        const jpeg = await new Promise((resolve, reject) => {
+            canvas.toBlob(b => b ? resolve(b) : reject(new Error('Image conversion failed')), 'image/jpeg', 0.92);
+        });
+        return { blob: jpeg, ext: 'jpg', mime: 'image/jpeg' };
+    } catch (e) {
+        // A server error page is not an image; skip it instead of packing HTML.
+        if (!blob.type.startsWith('image/')) throw e;
+        // Fall back to the original file rather than dropping the page.
+        const subtype = (blob.type.split('/')[1] || 'jpg').replace('jpeg', 'jpg');
+        return { blob, ext: subtype, mime: blob.type };
+    }
+}
+
+async function generateEpub(imageUrls, title) {
+    if (!window.JSZip) {
+        throw new Error('JSZip library not loaded');
+    }
+
+    const zip = new JSZip();
+    const total = imageUrls.length;
+    const bookTitle = escapeXml(title || 'Manga Chapter');
+    const bookId = 'urn:uuid:' + (crypto.randomUUID ? crypto.randomUUID() : Date.now());
+    const pages = [];
+    const images = [];
+
+    // The mimetype entry must be the first file and stored without compression.
+    zip.file('mimetype', 'application/epub+zip', { compression: 'STORE' });
+
+    for (let i = 0; i < total; i++) {
+        updateProgress('Creating EPUB...', (i / total) * 85, `${i + 1} / ${total} images`);
+
+        try {
+            const image = await fetchEpubImage(imageUrls[i]);
+            const num = String(i + 1).padStart(3, '0');
+            const imageName = `images/${num}.${image.ext}`;
+            const pageName = `page_${num}.xhtml`;
+            const imageId = `img_${i + 1}`;
+            const pageId = `page_${i + 1}`;
+
+            zip.file(`OEBPS/${imageName}`, image.blob);
+            zip.file(`OEBPS/${pageName}`, `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <title>Page ${i + 1}</title>
+  <link rel="stylesheet" type="text/css" href="style.css"/>
+</head>
+<body>
+  <div class="page"><img src="${imageName}" alt="Page ${i + 1}"/></div>
+</body>
+</html>`);
+
+            images.push({ id: imageId, name: imageName, mime: image.mime });
+            pages.push({ id: pageId, name: pageName });
+        } catch (e) {
+            console.warn(`Failed to add image ${i + 1} to EPUB:`, e);
+        }
+    }
+
+    if (pages.length === 0) {
+        throw new Error('No images could be fetched for the EPUB');
+    }
+
+    zip.file('OEBPS/style.css', `html, body { margin: 0; padding: 0; }
+.page { text-align: center; }
+.page img { max-width: 100%; height: auto; }`);
+
+    const modified = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
+    const manifest = [
+        '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>',
+        '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>',
+        '<item id="css" href="style.css" media-type="text/css"/>',
+        ...images.map(img => `<item id="${img.id}" href="${img.name}" media-type="${img.mime}"/>`),
+        ...pages.map(page => `<item id="${page.id}" href="${page.name}" media-type="application/xhtml+xml"/>`)
+    ].join('\n    ');
+    const spine = pages.map(page => `<itemref idref="${page.id}"/>`).join('\n    ');
+    const navItems = pages.map((page, i) => `<li><a href="${page.name}">Page ${i + 1}</a></li>`).join('\n      ');
+    const ncxNavPoints = pages.map((page, i) => `
+    <navPoint id="navPoint-${i + 1}" playOrder="${i + 1}">
+      <navLabel><text>Page ${i + 1}</text></navLabel>
+      <content src="${page.name}"/>
+    </navPoint>`).join('');
+
+    zip.file('OEBPS/content.opf', `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="bookid">${bookId}</dc:identifier>
+    <dc:title>${bookTitle}</dc:title>
+    <dc:language>en</dc:language>
+    <meta property="dcterms:modified">${modified}</meta>
+  </metadata>
+  <manifest>
+    ${manifest}
+  </manifest>
+  <spine toc="ncx">
+    ${spine}
+  </spine>
+</package>`);
+
+    zip.file('OEBPS/nav.xhtml', `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="en">
+<head><meta charset="utf-8"/><title>${bookTitle}</title></head>
+<body>
+  <nav epub:type="toc" id="toc">
+    <h1>${bookTitle}</h1>
+    <ol>
+      ${navItems}
+    </ol>
+  </nav>
+</body>
+</html>`);
+
+    zip.file('OEBPS/toc.ncx', `<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <head>
+    <meta name="dtb:uid" content="${bookId}"/>
+    <meta name="dtb:depth" content="1"/>
+    <meta name="dtb:totalPageCount" content="0"/>
+    <meta name="dtb:maxPageNumber" content="0"/>
+  </head>
+  <docTitle><text>${bookTitle}</text></docTitle>
+  <navMap>${ncxNavPoints}
+  </navMap>
+</ncx>`);
+
+    zip.file('META-INF/container.xml', `<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`);
+
+    updateProgress('Compressing EPUB...', 95, `${pages.length} pages`);
+    const blob = await zip.generateAsync({ type: 'blob', mimeType: 'application/epub+zip' });
+    return URL.createObjectURL(blob);
+}
+
 // ========== FINISH AUTO DOWNLOAD ==========
+function reportAutoFailure(message) {
+    console.error(message);
+    if (isAutoMode) {
+        // Close this tab and let the background move on to the next chapter.
+        chrome.runtime.sendMessage({
+            action: "download_images",
+            images: [],
+            chapterTitle: document.title,
+            autoClose: true
+        });
+    } else {
+        alert(message);
+    }
+}
+
 async function finishAutoDownload() {
     console.log(`Auto Scroll Finished. Format: ${downloadFormat}`);
 
@@ -135,8 +310,7 @@ async function finishAutoDownload() {
 
     if (selectedUrls.length === 0) {
         removeProgressOverlay();
-        console.warn("No images found during auto-scroll.");
-        alert("Epsilon Downloader: No images found. Scroll might have failed.");
+        reportAutoFailure("Epsilon Downloader: No images found. Scroll might have failed.");
         return;
     }
 
@@ -167,8 +341,33 @@ async function finishAutoDownload() {
 
         } catch (e) {
             removeProgressOverlay();
-            console.error("PDF generation failed:", e);
-            alert("Error generating PDF: " + e.message);
+            reportAutoFailure("Error generating PDF: " + e.message);
+            return;
+        }
+    }
+
+    // ===== EPUB FORMAT =====
+    if (downloadFormat === 'epub') {
+        try {
+            updateProgress('Generating EPUB...', 30, '');
+
+            const epubUrl = await generateEpub(selectedUrls, title);
+            updateProgress('Downloading EPUB...', 90, '');
+
+            chrome.runtime.sendMessage({
+                action: "download_images",
+                isEpub: true,
+                epubUrl: epubUrl,
+                chapterTitle: title,
+                autoClose: true
+            });
+
+            setTimeout(removeProgressOverlay, 1500);
+            return;
+
+        } catch (e) {
+            removeProgressOverlay();
+            reportAutoFailure("Error generating EPUB: " + e.message);
             return;
         }
     }
@@ -198,8 +397,7 @@ async function finishAutoDownload() {
 
         } catch (e) {
             removeProgressOverlay();
-            console.error("ZIP generation failed:", e);
-            alert("Error generating ZIP: " + e.message);
+            reportAutoFailure("Error generating ZIP: " + e.message);
             return;
         }
     }
@@ -285,54 +483,77 @@ function createDownloadButton() {
     }
 }
 
+// True while a visible canvas is still waiting to be rendered/captured.
+function hasPendingVisibleCanvas() {
+    const container = document.querySelector('section.flex.flex-col.mx-auto.gap-0');
+    if (!container) return false;
+
+    for (const canvas of container.querySelectorAll('canvas')) {
+        if (processedCanvases.has(canvas)) continue;
+        const rect = canvas.getBoundingClientRect();
+        if (rect.bottom >= 0 && rect.top <= window.innerHeight) return true;
+    }
+    return false;
+}
+
 function startAutoScroll() {
-    console.log("Starting reliable auto-scroll...");
+    console.log("Starting fast auto-scroll...");
 
-    // We aim for 100px every 'settingScrollSpeed' ms.
-    // In background, intervals might throttle to 1000ms.
-    // If we rely on fixed distance per tick, it becomes very slow.
-    // Solution: Time-based scrolling.
+    // Jump most of a screen per tick instead of crawling 50px at a time.
+    const step = Math.max(300, Math.floor(window.innerHeight * 0.75));
+    const stepInterval = Math.max(50, settingScrollSpeed); // ms between steps
 
-    const speedPerSec = (1000 / settingScrollSpeed) * 100; // pixels per second target
-    const stepInterval = 100; // Try to run logic every 100ms
+    let lastScrollY = -1;
+    let lastScrollHeight = 0;
+    let stableTicks = 0;
+    let waitStartedAt = 0;
 
-    let lastScrollY = window.scrollY;
-    let samePosCount = 0;
+    // Stop the site's smooth-scroll CSS from slowing us down.
+    const html = document.documentElement;
+    const previousScrollBehavior = html.style.scrollBehavior;
+    html.style.scrollBehavior = 'auto';
 
     autoScrollTimer = setInterval(() => {
-        const scrollHeight = document.body.scrollHeight;
-        const currentScroll = window.scrollY;
-        const targetScroll = currentScroll + (speedPerSec * (stepInterval / 1000));
+        scanForNewCanvases();
 
-        window.scrollTo(0, targetScroll);
-
-        // Check progress
-        if (Math.abs(window.scrollY - lastScrollY) < 10) {
-            samePosCount++;
+        // Wait for on-screen canvases to finish rendering before moving on, so
+        // fast scrolling can't skip pages. The timeout keeps a broken image
+        // from stalling the whole download.
+        if (hasPendingVisibleCanvas()) {
+            if (!waitStartedAt) waitStartedAt = Date.now();
+            if (Date.now() - waitStartedAt >= 3000) {
+                waitStartedAt = 0;
+                window.scrollBy(0, step);
+                scanForNewCanvases();
+            }
         } else {
-            samePosCount = 0;
-            // Scan for new content while scrolling
+            waitStartedAt = 0;
+            window.scrollBy(0, step);
             scanForNewCanvases();
         }
 
-        lastScrollY = window.scrollY;
+        const scrollHeight = document.body.scrollHeight;
+        const currentScroll = window.scrollY;
+        const atBottom = (window.innerHeight + currentScroll) >= scrollHeight - 50;
 
-        // Update progress indicator during scroll
-        const scrollPercent = Math.min(100, (currentScroll / (scrollHeight - window.innerHeight)) * 100);
+        // Lazy-loaded pages increase the page height, so only stop once it settles.
+        if (currentScroll === lastScrollY && scrollHeight === lastScrollHeight) stableTicks++;
+        else stableTicks = 0;
+        lastScrollY = currentScroll;
+        lastScrollHeight = scrollHeight;
+
+        const scrollPercent = scrollHeight > window.innerHeight
+            ? Math.min(100, (currentScroll / (scrollHeight - window.innerHeight)) * 100)
+            : 100;
         const capturedCount = allFoundCandidates.length;
         updateProgress('Scrolling page...', Math.max(5, scrollPercent * 0.5), `Captured: ${capturedCount} images`);
 
-        // End Condition: Bottom reached OR Stuck for too long (loading finished)
-        if ((window.innerHeight + window.scrollY) >= scrollHeight - 50 || samePosCount > 20) {
-
-            // If we are stuck but height is small, maybe just loading?
-            // But if we are at bottom, we are good.
-            if ((window.innerHeight + window.scrollY) >= scrollHeight - 50) {
-                clearInterval(autoScrollTimer);
-                console.log(`Bottom reached. Waiting ${settingCloseDelay}s...`);
-                updateProgress('Scroll complete!', 50, `Found ${capturedCount} images. Processing...`);
-                setTimeout(finishAutoDownload, settingCloseDelay * 1000);
-            }
+        if (atBottom && stableTicks >= 3) {
+            clearInterval(autoScrollTimer);
+            html.style.scrollBehavior = previousScrollBehavior;
+            console.log(`Bottom reached. Waiting ${settingCloseDelay}s...`);
+            updateProgress('Scroll complete!', 50, `Found ${capturedCount} images. Processing...`);
+            setTimeout(finishAutoDownload, settingCloseDelay * 1000);
         }
     }, stepInterval);
 }
@@ -357,11 +578,11 @@ function startAutoCapture() {
     // Check immediately
     scanForNewCanvases();
 
-    // Check on scroll (throttled to 150ms for faster capture)
-    window.addEventListener('scroll', throttle(scanForNewCanvases, 150));
+    // Check on scroll (throttled to 100ms for faster capture)
+    window.addEventListener('scroll', throttle(scanForNewCanvases, 100));
 
-    // Also check periodically (500ms for faster detection of lazy-loaded content)
-    setInterval(scanForNewCanvases, 500);
+    // Also check periodically so canvases that render after a scroll are caught
+    setInterval(scanForNewCanvases, 250);
 }
 
 function scanForNewCanvases() {
@@ -497,6 +718,7 @@ function showSelectionModal(candidates) {
         <select id="ed-format-select" style="padding:6px 10px; border-radius:4px; background:#333; color:#fff; border:1px solid #555; margin-right:8px;">
           <option value="images">📁 Images</option>
           <option value="pdf">📄 PDF</option>
+          <option value="epub">📚 EPUB</option>
           <option value="zip">📦 ZIP</option>
         </select>
         <button id="ed-btn-download" class="ed-btn-sm ed-btn-primary">Download (<span id="ed-count">0</span>)</button>
@@ -601,6 +823,20 @@ function showSelectionModal(candidates) {
                     action: "download_images",
                     isPdf: true,
                     pdfUrl: pdfUrl,
+                    chapterTitle: title
+                });
+
+            } else if (selectedFormat === 'epub') {
+                // EPUB Generation
+                updateProgress('Generating EPUB...', 20, '');
+
+                const epubUrl = await generateEpub(selectedUrls, title);
+                updateProgress('Downloading EPUB...', 90, '');
+
+                chrome.runtime.sendMessage({
+                    action: "download_images",
+                    isEpub: true,
+                    epubUrl: epubUrl,
                     chapterTitle: title
                 });
 
