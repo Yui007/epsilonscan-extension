@@ -41,6 +41,17 @@ resumeQueue();
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
+  // Screenshot capture for readers that paint pages on protected canvases.
+  if (request.action === "capture_tab") {
+    chrome.tabs.update(sender.tab.id, { active: true }, () => {
+      chrome.tabs.captureVisibleTab(sender.tab.windowId, { format: 'jpeg', quality: 92 }, (dataUrl) => {
+        if (chrome.runtime.lastError) sendResponse({ error: chrome.runtime.lastError.message });
+        else sendResponse({ dataUrl });
+      });
+    });
+    return true;
+  }
+
   if (request.action === "download_images") {
     const { chapterTitle, autoClose } = request;
     const folderName = sanitizeFolderName(chapterTitle);
@@ -171,8 +182,8 @@ async function processQueue() {
     const separator = url.includes('?') ? '&' : '?';
     const targetUrl = `${url}${separator}auto=true&speed=${settings.scrollSpeed}&delay=${settings.closeDelay}&format=${settings.format}`;
 
-    // Open in background (active: false)
-    const tab = await chrome.tabs.create({ url: targetUrl, active: false });
+    // Open in the foreground so the user can see each chapter being read/exported.
+    const tab = await chrome.tabs.create({ url: targetUrl, active: true });
     await store.set({ [ACTIVE_TAB_KEY]: tab.id });
   } catch (e) {
     console.error('Queue processing failed:', e);

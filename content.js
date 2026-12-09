@@ -11,6 +11,18 @@ const downloadFormat = urlParams.get('format') || 'images'; // 'images', 'pdf', 
 const MIN_WIDTH = 200;
 const MIN_HEIGHT = 200;
 
+// The reader was renamed to section.reader-plates; keep the old one as fallback.
+const READER_SELECTORS = ['section.reader-plates', 'section.flex.flex-col.mx-auto.gap-0'];
+
+// Reader canvases, or every canvas on the page if the reader markup changes again.
+function getReaderCanvases() {
+    for (const selector of READER_SELECTORS) {
+        const container = document.querySelector(selector);
+        if (container) return container.querySelectorAll('canvas');
+    }
+    return document.querySelectorAll('canvas');
+}
+
 // Global state
 let allFoundCandidates = [];
 let globalSeenUrls = new Set();
@@ -78,6 +90,289 @@ function updateProgress(status, percent, count) {
 function removeProgressOverlay() {
     const overlay = document.getElementById('ed-progress-overlay');
     if (overlay) overlay.remove();
+}
+
+// ========== SCREENSHOT CAPTURE ==========
+// Fallback for readers that paint pages on protected canvases: capture what the
+// tab is actually showing, one viewport at a time.
+
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+const SCREENSHOT_SELECTORS = [
+    ...READER_SELECTORS,
+    '.reader-plates', '[data-reader]', '[data-page-list]', '.reader', '#reader',
+    '[id*="reader"]', '[class*="viewer"]', '[class*="strip"]', '[class*="webtoon"]',
+    '.chapter-reader', '.chapter-content', '.chapter-pages',
+    '.page-list', '.pages', '.u41qzuowp', '.g517tlgs3', '.x4akldua', '.d511yemp3',
+    '[class*="reader"]', '[class*="plate"]', '[class*="chapter"]', '[class*="page-"]'
+];
+
+// Known reader containers; the tallest match wins, so generic selectors are safe.
+function getReaderElement() {
+    let best = null;
+    let bestHeight = MIN_HEIGHT;
+    for (const selector of SCREENSHOT_SELECTORS) {
+        for (const el of document.querySelectorAll(selector)) {
+            const height = el.getBoundingClientRect().height;
+            if (height > bestHeight) {
+                best = el;
+                bestHeight = height;
+            }
+        }
+    }
+    if (best) return best;
+
+    // Otherwise: whatever holds the most page-sized canvases/images is the reader.
+    const pages = [...document.querySelectorAll('canvas, img')].filter(el =>
+        el.tagName === 'IMG'
+            ? el.naturalWidth >= MIN_WIDTH && el.naturalHeight >= MIN_HEIGHT
+            : el.width >= MIN_WIDTH && el.height >= MIN_HEIGHT
+    );
+    if (pages.length) {
+        const counts = new Map();
+        for (const page of pages) {
+            let node = page.parentElement;
+            for (let depth = 0; node && node !== document.body && depth < 6; node = node.parentElement, depth++) {
+                counts.set(node, (counts.get(node) || 0) + 1);
+            }
+        }
+        let bestCount = 0;
+        counts.forEach((count, node) => {
+            if (count > bestCount) {
+                best = node;
+                bestCount = count;
+            }
+        });
+        if (best) return best;
+    }
+
+    // Last resort: the tallest narrow block on the page is normally the chapter strip.
+    bestHeight = MIN_HEIGHT * 3;
+    document.querySelectorAll('main div').forEach(el => {
+        const rect = el.getBoundingClientRect();
+        if (rect.width >= 400 && rect.height > bestHeight) {
+            best = el;
+            bestHeight = rect.height;
+        }
+    });
+    return best;
+}
+
+// Readers that scroll inside their own pane instead of the window.
+function getScrollRoot(el) {
+    for (let node = el; node && node !== document.body && node !== document.documentElement; node = node.parentElement) {
+        const style = getComputedStyle(node);
+        if (/(auto|scroll)/.test(style.overflowY) && node.scrollHeight > node.clientHeight + 10) return node;
+    }
+    return document.scrollingElement || document.documentElement;
+}
+
+function scrollOps(root) {
+    const windowScroll = root === document.scrollingElement || root === document.documentElement;
+    if (windowScroll) {
+        return {
+            top: () => window.scrollY,
+            height: () => window.innerHeight,
+            max: () => document.documentElement.scrollHeight,
+            to: y => window.scrollTo(0, y),
+            by: y => window.scrollBy(0, y)
+        };
+    }
+    return {
+        top: () => root.scrollTop,
+        height: () => root.clientHeight,
+        max: () => root.scrollHeight,
+        to: y => { root.scrollTop = y; },
+        by: y => { root.scrollTop += y; }
+    };
+}
+
+// Page elements (canvases or images) large enough to be chapter pages.
+function findPageElements() {
+    return [...document.querySelectorAll('canvas, img')]
+        .map(el => ({ el: el, rect: el.getBoundingClientRect() }))
+        .filter(({ el, rect }) => {
+            if (rect.width < 350 || rect.height < 300) return false;
+            if (el.tagName === 'IMG') return !el.complete || el.naturalWidth >= 200;
+            return el.width >= 200;
+        })
+        .sort((a, b) => a.rect.top - b.rect.top);
+}
+
+let lastCaptureAt = 0;
+
+async function captureTabScreenshot() {
+    // Chrome allows at most 2 captureVisibleTab calls per second.
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const wait = 600 - (Date.now() - lastCaptureAt);
+        if (wait > 0) await sleep(wait);
+        lastCaptureAt = Date.now();
+
+        const dataUrl = await new Promise(resolve => {
+            chrome.runtime.sendMessage({ action: 'capture_tab' }, response => {
+                if (chrome.runtime.lastError || !response || response.error) resolve(null);
+                else resolve(response.dataUrl);
+            });
+        });
+        if (dataUrl) return dataUrl;
+        await sleep(500);
+    }
+    return null;
+}
+
+async function cropScreenshot(dataUrl, bounds) {
+    const img = await new Promise((resolve, reject) => {
+        const image = new Image();
+        image.onload = () => resolve(image);
+        image.onerror = reject;
+        image.src = dataUrl;
+    });
+
+    const scale = img.width / window.innerWidth;
+
+    // Only crop sideways when the page column looks sane; otherwise keep full width.
+    const cropX = bounds && bounds.width >= 300 && bounds.width <= window.innerWidth + 1;
+    const left = cropX ? Math.max(0, bounds.left) : 0;
+    const width = cropX ? Math.min(window.innerWidth - left, bounds.width) : window.innerWidth;
+
+    const sx = left * scale;
+    const sw = width * scale;
+    if (sw < 10) return null;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(sw);
+    canvas.height = img.height;
+    canvas.getContext('2d').drawImage(img, sx, 0, sw, img.height, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.92);
+}
+
+async function captureScreenshots() {
+    const reader = getReaderElement() || document.querySelector('main') || document.body;
+
+    // Give lazily rendered pages a moment; without canvases/images this returns at once.
+    const waitForPages = async (timeout) => {
+        const started = Date.now();
+        while (Date.now() - started < timeout) {
+            const pending = [...reader.querySelectorAll('canvas, img')].some(el => {
+                const rect = el.getBoundingClientRect();
+                if (rect.bottom < 0 || rect.top > window.innerHeight) return false;
+                return el.tagName === 'IMG'
+                    ? !el.complete || el.naturalWidth < MIN_WIDTH
+                    : el.width < MIN_WIDTH;
+            });
+            if (!pending) return;
+            await sleep(150);
+        }
+    };
+
+    const hidden = [];
+    const hide = el => {
+        hidden.push([el, el.style.display]);
+        el.style.display = 'none';
+    };
+
+    // Our own overlay would otherwise end up in every screenshot.
+    document.querySelectorAll('#ed-progress-overlay, #ed-modal-overlay').forEach(hide);
+
+    // Ads, sticky headers and any other layer painted over the reader.
+    document.querySelectorAll('iframe[src*="ads."], iframe[title="advertisement"]').forEach(hide);
+    const readerRect = reader.getBoundingClientRect();
+    document.querySelectorAll('body *').forEach(el => {
+        if (el === reader || el.contains(reader) || reader.contains(el)) return;
+        const style = getComputedStyle(el);
+        if (style.position !== 'fixed' && style.position !== 'sticky') return;
+        if (!(parseInt(style.zIndex) > 0)) return;
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 1 || rect.height < 1) return;
+        if (rect.right < readerRect.left || rect.left > readerRect.right) return;
+        if (rect.bottom < 0 || rect.top > window.innerHeight) return;
+        hide(el);
+    });
+
+    const root = getScrollRoot(reader);
+    const scroll = scrollOps(root);
+    const windowScroll = root === document.scrollingElement || root === document.documentElement;
+
+    const html = document.documentElement;
+    const previousScroll = scroll.top();
+    const previousBehavior = html.style.scrollBehavior;
+    html.style.scrollBehavior = 'auto';
+    if (!windowScroll) root.style.scrollBehavior = 'auto';
+
+    const shots = [];
+    try {
+        // Jump to the top so lazy/virtualized readers mount their first pages.
+        scroll.to(0);
+        await sleep(900);
+
+        // Anchor the capture to the first page that is actually on the page,
+        // not to a class name (those change between deploys).
+        const pages = findPageElements();
+        const firstPage = pages[0];
+        const bounds = firstPage ? { left: firstPage.rect.left, width: firstPage.rect.width } : null;
+        const fallback = firstPage ? firstPage.el : (document.querySelector('main') || reader);
+
+        const start = windowScroll
+            ? scroll.top() + fallback.getBoundingClientRect().top
+            : scroll.top() + fallback.getBoundingClientRect().top - root.getBoundingClientRect().top;
+        scroll.to(Math.max(0, start));
+        await waitForPages(1500);
+        await sleep(400);
+
+        // Stop at the bottom of the reader strip, before comments/footer.
+        let container = null;
+        if (firstPage) {
+            let bestHeight = window.innerHeight * 2;
+            for (let node = firstPage.el.parentElement, depth = 0; node && depth < 10; node = node.parentElement, depth++) {
+                const rect = node.getBoundingClientRect();
+                if (rect.width >= 400 && rect.width <= 1300 && rect.height > bestHeight) {
+                    container = node;
+                    bestHeight = rect.height;
+                }
+            }
+        }
+
+        let previousPosition = -1;
+        for (let i = 0; i < 200; i++) {
+            const position = scroll.top();
+            if (position === previousPosition) break; // Scroller stopped moving.
+            previousPosition = position;
+
+            const dataUrl = await captureTabScreenshot();
+            if (dataUrl) {
+                try {
+                    const shot = await cropScreenshot(dataUrl, bounds);
+                    if (shot) shots.push(shot);
+                } catch (e) {
+                    console.warn('Screenshot crop failed:', e);
+                }
+            }
+
+            updateProgress('Capturing pages...', 10, `${shots.length} pages`);
+
+            let end = scroll.max();
+            if (container) {
+                const containerEnd = windowScroll
+                    ? scroll.top() + container.getBoundingClientRect().bottom
+                    : scroll.top() + container.getBoundingClientRect().bottom - root.getBoundingClientRect().top;
+                end = Math.min(end, Math.max(containerEnd, scroll.top() + window.innerHeight));
+            }
+            if (position + scroll.height() >= end - 4) break;
+
+            scroll.by(scroll.height() - 30);
+            await waitForPages(1200);
+            await sleep(300);
+        }
+    } finally {
+        hidden.forEach(([el, display]) => { el.style.display = display; });
+        html.style.scrollBehavior = previousBehavior;
+        if (!windowScroll) root.style.scrollBehavior = '';
+        scroll.to(previousScroll);
+    }
+
+    return shots;
 }
 
 // ========== ZIP GENERATION ==========
@@ -300,13 +595,19 @@ async function finishAutoDownload() {
     updateProgress('Processing images...', 10, '');
 
     const candidates = getAllCandidates();
-    const selectedUrls = candidates.map(c => c.src);
+    let selectedUrls = candidates.map(c => c.src);
 
     // Get title
     let title = document.title;
     const h1 = document.querySelector('h1');
     if (h1) title = h1.innerText;
     title = title.replace(/[<>:"/\\|?*]/g, "").trim();
+
+    // Protected readers paint pages on canvases that can't be read: capture them instead.
+    if (selectedUrls.length === 0) {
+        updateProgress('Capturing pages...', 12, 'Taking screenshots');
+        selectedUrls = await captureScreenshots();
+    }
 
     if (selectedUrls.length === 0) {
         removeProgressOverlay();
@@ -485,10 +786,7 @@ function createDownloadButton() {
 
 // True while a visible canvas is still waiting to be rendered/captured.
 function hasPendingVisibleCanvas() {
-    const container = document.querySelector('section.flex.flex-col.mx-auto.gap-0');
-    if (!container) return false;
-
-    for (const canvas of container.querySelectorAll('canvas')) {
+    for (const canvas of getReaderCanvases()) {
         if (processedCanvases.has(canvas)) continue;
         const rect = canvas.getBoundingClientRect();
         if (rect.bottom >= 0 && rect.top <= window.innerHeight) return true;
@@ -586,10 +884,7 @@ function startAutoCapture() {
 }
 
 function scanForNewCanvases() {
-    const container = document.querySelector('section.flex.flex-col.mx-auto.gap-0');
-    if (!container) return; // Not on the manga page yet
-
-    const canvases = container.querySelectorAll('canvas');
+    const canvases = getReaderCanvases();
     let addedCount = 0;
 
     canvases.forEach((canvas, idx) => {
@@ -664,8 +959,22 @@ function getAllCandidates() {
     return allFoundCandidates;
 }
 
-function scanAndShowModal() {
-    const candidates = getAllCandidates();
+async function scanAndShowModal() {
+    let candidates = getAllCandidates();
+
+    // Protected readers paint pages on canvases that can't be read: capture them instead.
+    if (candidates.length === 0) {
+        createProgressOverlay();
+        updateProgress('Capturing pages...', 10, 'Taking screenshots');
+        const shots = await captureScreenshots();
+        removeProgressOverlay();
+
+        shots.forEach(src => {
+            allFoundCandidates.push({ type: 'screenshot', src: src, width: 1000, height: 1500, selected: true });
+            globalSeenUrls.add(src);
+        });
+        candidates = allFoundCandidates;
+    }
 
     // Initial Filter: select likely candidates if they are new
     candidates.forEach(c => {
