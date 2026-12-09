@@ -44,9 +44,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   // Screenshot capture for readers that paint pages on protected canvases.
   if (request.action === "capture_tab") {
     chrome.tabs.update(sender.tab.id, { active: true }, () => {
-      chrome.tabs.captureVisibleTab(sender.tab.windowId, { format: 'jpeg', quality: 92 }, (dataUrl) => {
-        if (chrome.runtime.lastError) sendResponse({ error: chrome.runtime.lastError.message });
-        else sendResponse({ dataUrl });
+      // captureVisibleTab fails when the window is behind another app.
+      chrome.windows.update(sender.tab.windowId, { focused: true }, () => {
+        chrome.tabs.captureVisibleTab(sender.tab.windowId, { format: 'jpeg', quality: 92 }, (dataUrl) => {
+          if (chrome.runtime.lastError) sendResponse({ error: chrome.runtime.lastError.message });
+          else sendResponse({ dataUrl });
+        });
       });
     });
     return true;

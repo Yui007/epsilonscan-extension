@@ -109,6 +109,28 @@ const SCREENSHOT_SELECTORS = [
     '[class*="reader"]', '[class*="plate"]', '[class*="chapter"]', '[class*="page-"]'
 ];
 
+// The chapter strip is the tall, page-width block that has no text of its own.
+// Some readers paint the pages inside a closed shadow root, so child nodes,
+// canvases and class names are invisible from here; the empty block is the anchor.
+function getPageStrip() {
+    let best = null;
+    let bestText = Infinity;
+    let bestHeight = 0;
+    document.querySelectorAll('main div, main section').forEach(el => {
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 300 || rect.width > 1100) return;
+        if (rect.height < window.innerHeight * 1.5) return;
+        if (getComputedStyle(el).position === 'fixed') return;
+        const text = (el.innerText || '').trim().length;
+        if (text < bestText || (text === bestText && rect.height > bestHeight)) {
+            best = el;
+            bestText = text;
+            bestHeight = rect.height;
+        }
+    });
+    return best;
+}
+
 // Known reader containers; the tallest match wins, so generic selectors are safe.
 function getReaderElement() {
     let best = null;
@@ -125,11 +147,10 @@ function getReaderElement() {
     if (best) return best;
 
     // Otherwise: whatever holds the most page-sized canvases/images is the reader.
-    const pages = [...document.querySelectorAll('canvas, img')].filter(el =>
-        el.tagName === 'IMG'
-            ? el.naturalWidth >= MIN_WIDTH && el.naturalHeight >= MIN_HEIGHT
-            : el.width >= MIN_WIDTH && el.height >= MIN_HEIGHT
-    );
+    const pages = [...document.querySelectorAll('canvas, img')].filter(el => {
+        const rect = el.getBoundingClientRect();
+        return rect.width >= MIN_WIDTH && rect.height >= MIN_HEIGHT;
+    });
     if (pages.length) {
         const counts = new Map();
         for (const page of pages) {
@@ -148,7 +169,10 @@ function getReaderElement() {
         if (best) return best;
     }
 
-    // Last resort: the tallest narrow block on the page is normally the chapter strip.
+    // Last resort: the empty tall chapter strip.
+    const strip = getPageStrip();
+    if (strip) return strip;
+
     bestHeight = MIN_HEIGHT * 3;
     document.querySelectorAll('main div').forEach(el => {
         const rect = el.getBoundingClientRect();
@@ -189,18 +213,6 @@ function scrollOps(root) {
     };
 }
 
-// Page elements (canvases or images) large enough to be chapter pages.
-function findPageElements() {
-    return [...document.querySelectorAll('canvas, img')]
-        .map(el => ({ el: el, rect: el.getBoundingClientRect() }))
-        .filter(({ el, rect }) => {
-            if (rect.width < 350 || rect.height < 300) return false;
-            if (el.tagName === 'IMG') return !el.complete || el.naturalWidth >= 200;
-            return el.width >= 200;
-        })
-        .sort((a, b) => a.rect.top - b.rect.top);
-}
-
 let lastCaptureAt = 0;
 
 async function captureTabScreenshot() {
@@ -222,7 +234,7 @@ async function captureTabScreenshot() {
     return null;
 }
 
-async function cropScreenshot(dataUrl, bounds) {
+async function cropScreenshot(dataUrl, bounds, visibleBottom) {
     const img = await new Promise((resolve, reject) => {
         const image = new Image();
         image.onload = () => resolve(image);
@@ -241,15 +253,20 @@ async function cropScreenshot(dataUrl, bounds) {
     const sw = width * scale;
     if (sw < 10) return null;
 
+    // Trim the last shot at the end of the strip, before comments/footer.
+    const sh = visibleBottom === undefined
+        ? img.height
+        : Math.max(1, Math.min(img.height, visibleBottom * scale));
+
     const canvas = document.createElement('canvas');
     canvas.width = Math.round(sw);
-    canvas.height = img.height;
-    canvas.getContext('2d').drawImage(img, sx, 0, sw, img.height, 0, 0, canvas.width, canvas.height);
+    canvas.height = Math.round(sh);
+    canvas.getContext('2d').drawImage(img, sx, 0, sw, sh, 0, 0, canvas.width, canvas.height);
     return canvas.toDataURL('image/jpeg', 0.92);
 }
 
 async function captureScreenshots() {
-    const reader = getReaderElement() || document.querySelector('main') || document.body;
+    const reader = getPageStrip() || getReaderElement() || document.querySelector('main') || document.body;
 
     // Give lazily rendered pages a moment; without canvases/images this returns at once.
     const waitForPages = async (timeout) => {
@@ -269,31 +286,49 @@ async function captureScreenshots() {
 
     const hidden = [];
     const hide = el => {
+        if (!el || hidden.some(([node]) => node === el)) return;
         hidden.push([el, el.style.display]);
         el.style.display = 'none';
     };
 
-    // Our own overlay would otherwise end up in every screenshot.
-    document.querySelectorAll('#ed-progress-overlay, #ed-modal-overlay').forEach(hide);
+    // Our own controls would otherwise end up in every screenshot.
+    document.querySelectorAll('#ed-progress-overlay, #ed-modal-overlay, #epsilon-downloader-btn').forEach(hide);
 
-    // Ads, sticky headers and any other layer painted over the reader.
-    document.querySelectorAll('iframe[src*="ads."], iframe[title="advertisement"]').forEach(hide);
+    // Ad frames and the floating boxes that hold them.
+    document.querySelectorAll('iframe[src*="ads."], iframe[src*="/_ad/"], iframe[title="advertisement"]').forEach(iframe => {
+        hide(iframe);
+        for (let node = iframe.parentElement, depth = 0; node && node !== document.body && depth < 5; node = node.parentElement, depth++) {
+            const style = getComputedStyle(node);
+            if (style.position === 'fixed' || style.position === 'sticky') {
+                hide(node);
+                break;
+            }
+        }
+    });
+
+    // Fixed site bars (chapter navigation, drawers) sit on top of the pages.
     const readerRect = reader.getBoundingClientRect();
     document.querySelectorAll('body *').forEach(el => {
         if (el === reader || el.contains(reader) || reader.contains(el)) return;
         const style = getComputedStyle(el);
         if (style.position !== 'fixed' && style.position !== 'sticky') return;
-        if (!(parseInt(style.zIndex) > 0)) return;
         const rect = el.getBoundingClientRect();
         if (rect.width < 1 || rect.height < 1) return;
+        if (rect.height > window.innerHeight * 0.5) return; // Reader paint surface.
         if (rect.right < readerRect.left || rect.left > readerRect.right) return;
-        if (rect.bottom < 0 || rect.top > window.innerHeight) return;
-        hide(el);
+        if (style.visibility === 'hidden' || parseFloat(style.opacity) < 0.05) return;
+        if ((el.innerText || '').trim() || el.querySelector('iframe[src*="ads."], iframe[src*="/_ad/"]')) hide(el);
     });
 
     const root = getScrollRoot(reader);
     const scroll = scrollOps(root);
     const windowScroll = root === document.scrollingElement || root === document.documentElement;
+    const offset = el => {
+        const rect = el.getBoundingClientRect();
+        return windowScroll
+            ? scroll.top() + rect.top
+            : scroll.top() + rect.top - root.getBoundingClientRect().top;
+    };
 
     const html = document.documentElement;
     const previousScroll = scroll.top();
@@ -307,43 +342,28 @@ async function captureScreenshots() {
         scroll.to(0);
         await sleep(900);
 
-        // Anchor the capture to the first page that is actually on the page,
-        // not to a class name (those change between deploys).
-        const pages = findPageElements();
-        const firstPage = pages[0];
-        const bounds = firstPage ? { left: firstPage.rect.left, width: firstPage.rect.width } : null;
-        const fallback = firstPage ? firstPage.el : (document.querySelector('main') || reader);
-
-        const start = windowScroll
-            ? scroll.top() + fallback.getBoundingClientRect().top
-            : scroll.top() + fallback.getBoundingClientRect().top - root.getBoundingClientRect().top;
-        scroll.to(Math.max(0, start));
+        // Anchor to the strip itself: its children may live in a closed shadow root.
+        const stripRect = reader.getBoundingClientRect();
+        const bounds = { left: stripRect.left, width: stripRect.width };
+        const currentEnd = () => offset(reader) + reader.getBoundingClientRect().height;
+        let position = Math.max(0, offset(reader));
+        scroll.to(position);
         await waitForPages(1500);
         await sleep(400);
 
-        // Stop at the bottom of the reader strip, before comments/footer.
-        let container = null;
-        if (firstPage) {
-            let bestHeight = window.innerHeight * 2;
-            for (let node = firstPage.el.parentElement, depth = 0; node && depth < 10; node = node.parentElement, depth++) {
-                const rect = node.getBoundingClientRect();
-                if (rect.width >= 400 && rect.width <= 1300 && rect.height > bestHeight) {
-                    container = node;
-                    bestHeight = rect.height;
-                }
-            }
-        }
-
-        let previousPosition = -1;
-        for (let i = 0; i < 200; i++) {
-            const position = scroll.top();
-            if (position === previousPosition) break; // Scroller stopped moving.
-            previousPosition = position;
+        for (let i = 0; i < 300; i++) {
+            const maxTop = Math.max(0, scroll.max() - scroll.height());
+            scroll.to(Math.min(position, maxTop));
+            await waitForPages(1200);
+            await sleep(350);
+            position = scroll.top();
 
             const dataUrl = await captureTabScreenshot();
             if (dataUrl) {
                 try {
-                    const shot = await cropScreenshot(dataUrl, bounds);
+                    const end = currentEnd();
+                    const visibleBottom = end < position + scroll.height() ? end - position : undefined;
+                    const shot = await cropScreenshot(dataUrl, bounds, visibleBottom);
                     if (shot) shots.push(shot);
                 } catch (e) {
                     console.warn('Screenshot crop failed:', e);
@@ -352,18 +372,24 @@ async function captureScreenshots() {
 
             updateProgress('Capturing pages...', 10, `${shots.length} pages`);
 
-            let end = scroll.max();
-            if (container) {
-                const containerEnd = windowScroll
-                    ? scroll.top() + container.getBoundingClientRect().bottom
-                    : scroll.top() + container.getBoundingClientRect().bottom - root.getBoundingClientRect().top;
-                end = Math.min(end, Math.max(containerEnd, scroll.top() + window.innerHeight));
+            const end = currentEnd();
+            if (position + scroll.height() >= end - 4) {
+                // Lazy readers append pages when the end is reached; wait for the strip to settle.
+                let lastEnd = end;
+                let stable = 0;
+                for (let settle = 0; settle < 4 && stable < 2; settle++) {
+                    await sleep(800);
+                    const grown = currentEnd();
+                    if (grown > lastEnd + 4) {
+                        lastEnd = grown;
+                        stable = 0;
+                    } else {
+                        stable++;
+                    }
+                }
+                if (position + scroll.height() >= lastEnd - 4) break;
             }
-            if (position + scroll.height() >= end - 4) break;
-
-            scroll.by(scroll.height() - 30);
-            await waitForPages(1200);
-            await sleep(300);
+            position += scroll.height();
         }
     } finally {
         hidden.forEach(([el, display]) => { el.style.display = display; });
@@ -794,8 +820,9 @@ function hasPendingVisibleCanvas() {
     return false;
 }
 
-function startAutoScroll() {
+function startAutoScroll(onDone) {
     console.log("Starting fast auto-scroll...");
+    if (autoScrollTimer) clearInterval(autoScrollTimer);
 
     // Jump most of a screen per tick instead of crawling 50px at a time.
     const step = Math.max(300, Math.floor(window.innerHeight * 0.75));
@@ -848,10 +875,15 @@ function startAutoScroll() {
 
         if (atBottom && stableTicks >= 3) {
             clearInterval(autoScrollTimer);
+            autoScrollTimer = null;
             html.style.scrollBehavior = previousScrollBehavior;
             console.log(`Bottom reached. Waiting ${settingCloseDelay}s...`);
             updateProgress('Scroll complete!', 50, `Found ${capturedCount} images. Processing...`);
-            setTimeout(finishAutoDownload, settingCloseDelay * 1000);
+            if (onDone) {
+                onDone();
+            } else {
+                setTimeout(finishAutoDownload, settingCloseDelay * 1000);
+            }
         }
     }, stepInterval);
 }
@@ -965,6 +997,14 @@ async function scanAndShowModal() {
     // Protected readers paint pages on canvases that can't be read: capture them instead.
     if (candidates.length === 0) {
         createProgressOverlay();
+
+        // The reader only mounts pages while scrolling, so read the chapter first.
+        if (!isAutoMode) {
+            updateProgress('Scrolling page...', 5, 'Reading chapter');
+            window.scrollTo(0, 0);
+            await new Promise(resolve => startAutoScroll(resolve));
+        }
+
         updateProgress('Capturing pages...', 10, 'Taking screenshots');
         const shots = await captureScreenshots();
         removeProgressOverlay();
